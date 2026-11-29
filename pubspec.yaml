@@ -1,0 +1,48 @@
+name: better_chromium_cef
+description: "Chromium (CEF) browser engine for Flutter desktop with built-in AI agent support (MCP, CLI, function calling): tabs, spaces, profiles, history, bookmarks, passwords."
+version: 0.3.0
+repository: https://github.com/rohitsinghorg/better_chromium_cef
+issue_tracker: https://github.com/rohitsinghorg/better_chromium_cef/issues
+
+screenshots:
+  - description: "Browser with tabs, real favicons and a bookmarks bar."
+    path: screenshots/browser_white.png
+  - description: "An AI agent at work: glowing frame, agent cursor and Take control button over the page."
+    path: screenshots/agent_at_work.png
+  - description: "Spaces overview with live page thumbnails."
+    path: screenshots/spaces_overview.png
+  - description: "Connection security panel with certificate details."
+    path: screenshots/security_panel.png
+  - description: "Settings: theme and agent overlay customization."
+    path: screenshots/customize.png
+  - description: "Dark theme."
+    path: screenshots/browser_dark.png
+
+topics:
+  - webview
+  - chromium
+  - cef
+  - browser
+  - automation
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.47.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  sqlite3: ^3.9.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  plugin:
+    platforms:
+      macos:
+        pluginClass: BetterChromiumCefPlugin
+      windows:
+        pluginClass: BetterChromiumCefPluginCApi

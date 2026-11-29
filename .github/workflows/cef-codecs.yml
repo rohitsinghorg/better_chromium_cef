@@ -1,0 +1,87 @@
+# Builds CEF (the version pinned in native/cef_version.env) with proprietary
+# codecs (H.264/AAC/MP3, no DRM) and uploads the minimal distributions as
+# workflow artifacts. See tool/cef_codecs/README.md.
+#
+# A build needs ~150 GB of disk, 16-32 GB RAM and 3-8 hours, so standard
+# GitHub-hosted runners are not enough: use self-hosted or larger runners.
+# Runner labels are JSON arrays, e.g. ["self-hosted","macOS","ARM64"].
+name: CEF with proprietary codecs
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_arm64_runner:
+        description: Runner labels for macOS arm64 (JSON array, empty to skip)
+        default: '["self-hosted","macOS","ARM64"]'
+      macos_x64_runner:
+        description: Runner labels for macOS x64 (JSON array, empty to skip)
+        default: ''
+      windows_x64_runner:
+        description: Runner labels for Windows x64 (JSON array, empty to skip)
+        default: '["self-hosted","Windows","X64"]'
+      base_url:
+        description: Public URL prefix where you will host the archives (optional)
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          MAC_ARM64: ${{ inputs.macos_arm64_runner }}
+          MAC_X64: ${{ inputs.macos_x64_runner }}
+          WIN_X64: ${{ inputs.windows_x64_runner }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          targets = [
+              ("macOS arm64", "MAC_ARM64", "arm64"),
+              ("macOS x64", "MAC_X64", "x64"),
+              ("Windows x64", "WIN_X64", "x64"),
+          ]
+          include = []
+          for name, var, arch in targets:
+              labels = os.environ.get(var, "").strip()
+              if labels:
+                  include.append({"name": name, "runner": json.loads(labels), "arch": arch})
+          if not include:
+              raise SystemExit("No targets selected")
+          print("matrix=" + json.dumps({"include": include}))
+          EOF
+
+  build:
+    needs: plan
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build CEF with codecs
+        shell: bash
+        run: |
+          python tool/cef_codecs/build_cef_codecs.py \
+            --arch "${{ matrix.arch }}" \
+            --work-dir "${RUNNER_TEMP}/cef_codecs_build" \
+            --out-dir "${GITHUB_WORKSPACE}/build/cef_codecs" \
+            --base-url "${{ inputs.base_url }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cef-codecs-${{ runner.os }}-${{ matrix.arch }}
+          path: build/cef_codecs/*
+          retention-days: 30
+          compression-level: 0
