@@ -556,7 +556,7 @@ bool BrowserClient::OnCursorChange(CefRefPtr<CefBrowser> browser,
 bool BrowserClient::OnBeforePopup(
     CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int popup_id,
     const CefString& target_url, const CefString& target_frame_name,
-    WindowOpenDisposition target_disposition, bool user_gesture,
+    cef_window_open_disposition_t target_disposition, bool user_gesture,
     const CefPopupFeatures& popup_features, CefWindowInfo& window_info,
     CefRefPtr<CefClient>& client, CefBrowserSettings& settings,
     CefRefPtr<CefDictionaryValue>& extra_info, bool* no_javascript_access) {
