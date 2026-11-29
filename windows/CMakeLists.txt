@@ -169,6 +169,14 @@ set(better_chromium_cef_bundled_libraries
   PARENT_SCOPE
 )
 
-# Locale packs live in a sub-directory. A relative DESTINATION resolves against
-# the runner's install prefix (the folder that holds the app .exe).
-install(DIRECTORY "${CEF_ROOT}/Resources/locales" DESTINATION "." COMPONENT Runtime)
+# Locale packs live in a sub-directory next to the app .exe. Plugins are
+# configured before the runner sets CMAKE_INSTALL_PREFIX (to the generator
+# expression $<TARGET_FILE_DIR:...>), so a relative DESTINATION would resolve
+# against the unexpanded expression. Name the runner's folder directly instead.
+if(DEFINED BINARY_NAME)
+  set(_bcef_locales_dest "$<TARGET_FILE_DIR:${BINARY_NAME}>")
+else()
+  set(_bcef_locales_dest ".")
+endif()
+install(DIRECTORY "${CEF_ROOT}/Resources/locales"
+  DESTINATION "${_bcef_locales_dest}" COMPONENT Runtime)
