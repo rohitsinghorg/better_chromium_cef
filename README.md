@@ -12,7 +12,7 @@ are drawn into ordinary Flutter widgets, so you control the whole UI.
 | Platform | Status |
 | --- | --- |
 | macOS 13+ (Apple Silicon, Intel) | Supported and tested |
-| Windows 10+ (x64) | Implemented, not yet tested on a Windows machine |
+| Windows 10+ (x64) | Supported and tested |
 
 ## Features
 

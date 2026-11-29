@@ -422,8 +422,9 @@ Dart (lib/)                      JSON over MethodChannel "better_chromium_cef"
 
 * No macOS App Sandbox, so the app cannot ship on the Mac App Store. Direct
   distribution (Developer ID + notarization) works.
-* Frames are copied on the CPU (one memcpy per frame on macOS, plus a
-  BGRA→RGBA pass on Windows). Zero-copy GPU textures are planned.
+* Windows copies frames on the CPU (one copy per frame plus a BGRA→RGBA
+  pass, 60 fps). macOS uses the GPU path (see Rendering performance).
+  Zero-copy GPU textures are planned.
 * IME composition (CJK input) is basic: committed text works, but there is no
   inline candidate window yet.
 * Snapshots descend into same-origin iframes and open shadow roots.
