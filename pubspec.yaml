@@ -1,6 +1,6 @@
 name: better_chromium_cef
 description: "Chromium (CEF) browser engine for Flutter desktop with built-in AI agent support (MCP, CLI, function calling): tabs, spaces, profiles, history, bookmarks, passwords."
-version: 0.3.0
+version: 0.4.0
 repository: https://github.com/rohitsinghorg/better_chromium_cef
 issue_tracker: https://github.com/rohitsinghorg/better_chromium_cef/issues
 
