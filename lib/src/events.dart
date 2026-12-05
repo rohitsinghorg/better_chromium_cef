@@ -345,9 +345,14 @@ class RenderProcessTerminated {
 
 /// A Chrome DevTools Protocol event the controller subscribed to.
 class CdpEvent {
-  const CdpEvent(this.method, this.params);
+  const CdpEvent(this.method, this.params, {this.sessionId});
   final String method;
   final Map<String, dynamic> params;
+
+  /// Set when the event comes from a child session, such as a cross-origin
+  /// iframe attached with `Target.setAutoAttach` (flatten mode). Null for
+  /// the tab itself.
+  final String? sessionId;
 }
 
 /// A message posted from page JavaScript to a [JavaScriptChannel].

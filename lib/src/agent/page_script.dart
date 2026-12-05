@@ -45,10 +45,22 @@ const String agentPageScript = r'''
     if (t === 'IMG') return el.getAttribute('alt') ? 'img' : null;
     if (t === 'IFRAME' || t === 'FRAME') return 'iframe';
     if (t === 'DIALOG') return 'dialog';
+    if (t === 'NAV') return 'navigation';
+    if (t === 'MAIN') return 'main';
+    if (t === 'ASIDE') return 'complementary';
+    if (t === 'SEARCH') return 'search';
+    if (t === 'UL' || t === 'OL' || t === 'MENU') return 'list';
+    if (t === 'TABLE') return 'table';
+    if (t === 'FORM' && (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'))) return 'form';
     if (el.isContentEditable && el.getAttribute('contenteditable') !== null) return 'textbox';
     if (el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.tabIndex >= 0)) return 'clickable';
     return null;
   }
+
+  // Containers shown as a header line with their contents indented.
+  const SECTIONS = new Set(['navigation', 'main', 'banner', 'contentinfo', 'complementary', 'search', 'form', 'region', 'list', 'table', 'grid', 'menu', 'menubar', 'tablist', 'tabpanel', 'alert', 'alertdialog']);
+  // Explicit roles that only describe their text.
+  const TEXTUAL = new Set(['listitem', 'row', 'cell', 'gridcell', 'columnheader', 'rowheader', 'paragraph', 'generic', 'none', 'presentation', 'group', 'article', 'status', 'note']);
 
   const INTERACTIVE = new Set(['link', 'button', 'checkbox', 'radio', 'slider', 'spinbutton', 'searchbox', 'textbox', 'combobox', 'listbox', 'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'treeitem', 'clickable']);
 
@@ -75,6 +87,18 @@ const String agentPageScript = r'''
     const text = clean(el.innerText || el.textContent);
     if (text) return text;
     return clean(el.getAttribute('title') || el.getAttribute('name') || '');
+  }
+
+  // Name from aria-label(ledby) only: containers have no name from content.
+  function labelOf(el) {
+    const aria = el.getAttribute('aria-label');
+    if (aria) return clean(aria);
+    const by = el.getAttribute('aria-labelledby');
+    if (!by) return '';
+    return clean(by.split(/\s+/).map((id) => {
+      const n = el.ownerDocument.getElementById(id);
+      return n ? n.innerText || n.textContent : '';
+    }).join(' '));
   }
 
   function isVisible(el, rect) {
@@ -105,12 +129,15 @@ const String agentPageScript = r'''
       for (const el of kids) {
         if (nodes.length >= maxNodes) return;
         if (SKIP.has(el.tagName)) continue;
+        // Hidden from assistive tech and from input.
+        if (el.getAttribute('aria-hidden') === 'true' || el.inert) continue;
         const rect = el.getBoundingClientRect();
         const visible = isVisible(el, rect);
         const x = rect.left + ox;
         const y = rect.top + oy;
         const inView = x < vw && y < vh && x + rect.width > 0 && y + rect.height > 0;
-        const role = visible ? roleOf(el) : null;
+        let role = visible ? roleOf(el) : null;
+        if (role && TEXTUAL.has(role)) role = null;
         let childDepth = depth;
         if (role && (fullPage || inView)) {
           const pad = '  '.repeat(depth);
@@ -153,6 +180,10 @@ const String agentPageScript = r'''
             continue;
           } else if (role === 'dialog') {
             lines.push(`${pad}dialog "${nameOf(el, role)}"`);
+            childDepth = depth + 1;
+          } else if (SECTIONS.has(role)) {
+            const label = labelOf(el);
+            lines.push(label ? `${pad}${role} "${label}"` : `${pad}${role}`);
             childDepth = depth + 1;
           }
         } else if (visible && !role && TEXT_TAGS.has(el.tagName) && (fullPage || inView)) {

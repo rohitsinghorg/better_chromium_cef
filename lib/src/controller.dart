@@ -326,15 +326,19 @@ class ChromiumController extends ChangeNotifier {
     return value is Map<String, dynamic> ? value['value'] : null;
   }
 
-  /// Sends a raw Chrome DevTools Protocol command to this tab.
+  /// Sends a raw Chrome DevTools Protocol command to this tab, or to the
+  /// child session [sessionId] (for example a cross-origin iframe attached
+  /// with `Target.setAutoAttach` in flatten mode).
   Future<Map<String, dynamic>> callCdp(
     String method, [
     Map<String, Object?> params = const {},
+    String? sessionId,
   ]) async {
     try {
       final r = await _invokeWhenReady('cdp', {
         'method': method,
         'params': params,
+        'sessionId': ?sessionId,
       });
       return r is Map<String, dynamic> ? r : <String, dynamic>{};
     } on ChromiumException catch (e) {
@@ -831,12 +835,17 @@ class ChromiumController extends ChangeNotifier {
         final params = e['params'] is Map<String, dynamic>
             ? e['params'] as Map<String, dynamic>
             : <String, dynamic>{};
-        if (method == 'Runtime.bindingCalled') _handleBinding(params);
-        if (method == 'Security.visibleSecurityStateChanged') {
-          _security = SecurityState.fromCdp(params);
-          notifyListeners();
+        final sessionId = e['sessionId'] as String?;
+        if (sessionId == null) {
+          if (method == 'Runtime.bindingCalled') _handleBinding(params);
+          if (method == 'Security.visibleSecurityStateChanged') {
+            _security = SecurityState.fromCdp(params);
+            notifyListeners();
+          }
         }
-        if (_cdpWanted(method)) _cdp.add(CdpEvent(method, params));
+        if (_cdpWanted(method)) {
+          _cdp.add(CdpEvent(method, params, sessionId: sessionId));
+        }
       case 'closed':
         _closed = true;
         final id = _browserId;

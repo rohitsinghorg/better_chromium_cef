@@ -213,9 +213,24 @@ await page.fill('@8', 'flutter chromium');   // or 'text=...' or a CSS selector
 await page.press('Enter');
 await page.waitForLoad();
 
+// Find one element without a full snapshot (page and all iframes):
+final buy = await page.find(role: 'button', name: 'Buy now');
+await page.click(buy.first.ref);
+await page.click('role=link[name="Next page"]');   // or act on it directly
+
 await task.handOff('Please sign in, then press "Return to agent".');
 await task.finish(keep: ['p1']);   // closes other agent tabs, hands p1 to the user
 ```
+
+Snapshots come from Chromium's accessibility tree, so roles and names are
+the ones the browser computes: implicit ARIA roles, `aria-labelledby`
+names, closed shadow roots and `aria-hidden` content are all handled.
+Cross-origin iframes (payment forms, embeds) are included and can be
+clicked and filled like the rest of the page. Elements with only a pointer
+cursor (clickable `<div>` cards) show up as `clickable`. If the tree has
+no interactive elements (canvas apps), the snapshot falls back to the
+page-JavaScript outline; `snapshot(source: SnapshotSource.dom)` asks for it
+directly.
 
 Rules that hold for agents:
 
@@ -256,7 +271,7 @@ built-in glyphs anywhere, for example in a settings picker.
 
 ### External agents (MCP, CLI, function calling)
 
-One tool set (`AgentTools`: `page_goto`, `page_snapshot`, `page_click`,
+One tool set (`AgentTools`: `page_goto`, `page_snapshot`, `page_find`, `page_click`,
 `page_fill`, `page_press`, `page_screenshot`, `task_hand_off`,
 `task_finish` and more) is available three ways:
 
@@ -293,7 +308,9 @@ The CLI for shell-based agents:
 ```sh
 bcef goto https://news.ycombinator.com
 bcef snapshot              # outline with @refs
+bcef find button "Sign in" # one element's ref, without a full snapshot
 bcef click @12
+bcef click 'role=button[name="Sign in"]'
 bcef fill @4 "hello" && bcef press Enter
 bcef handoff "Please sign in" && bcef wait-user
 bcef finish

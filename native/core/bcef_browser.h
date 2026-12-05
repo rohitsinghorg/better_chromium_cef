@@ -59,6 +59,12 @@ class BrowserClient : public CefClient,
   void ExecuteDevToolsMethod(const std::string& method,
                              CefRefPtr<CefDictionaryValue> params,
                              std::shared_ptr<Responder> responder);
+  // Sends a CDP method to a flattened child session (an out-of-process
+  // iframe attached through Target.setAutoAttach).
+  void SendSessionMessage(const std::string& session_id,
+                          const std::string& method,
+                          CefRefPtr<CefDictionaryValue> params,
+                          std::shared_ptr<Responder> responder);
   void SetCdpSubscriptions(const std::vector<std::string>& events);
   void ShowDevTools(int x, int y);
   void ReplyJsDialog(int dialog_id, bool accept, const std::string& text);
@@ -207,6 +213,8 @@ class BrowserClient : public CefClient,
                                  const CefString& error_string) override;
 
   // --- CefDevToolsMessageObserver ---------------------------------------------
+  bool OnDevToolsMessage(CefRefPtr<CefBrowser> browser, const void* message,
+                         size_t message_size) override;
   void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message_id,
                               bool success, const void* result,
                               size_t result_size) override;
@@ -217,6 +225,7 @@ class BrowserClient : public CefClient,
  private:
   void Emit(const char* type, const std::string& extra_fields_json);
   void ComposeAndPush();
+  bool WantsCdpEvent(const std::string& name) const;
   CefRefPtr<CefFrame> MainFrame() const;
 
   const int id_;
@@ -247,6 +256,8 @@ class BrowserClient : public CefClient,
   CefRefPtr<CefRegistration> devtools_registration_;
   std::map<int, std::shared_ptr<Responder>> pending_cdp_;
   std::set<std::string> cdp_subscriptions_;  // "Domain.event" or "Domain.*"
+  // Ids for SendSessionMessage, far above CEF's own auto-assigned ids.
+  int next_session_message_id_ = 1 << 30;
 
   // Pending asynchronous UI requests answered from Dart.
   int next_request_id_ = 1;

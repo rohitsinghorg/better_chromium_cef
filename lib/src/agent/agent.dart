@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui' show Offset, Size;
+import 'dart:math' as math;
+import 'dart:ui' show Offset, Rect, Size;
 
 import 'package:flutter/foundation.dart';
 
@@ -11,6 +12,8 @@ import '../keys.dart';
 import '../native_bridge.dart';
 import '../profile.dart';
 import '../spaces/space.dart';
+import 'ax_snapshot.dart';
+import 'frame_sessions.dart';
 import 'page_script.dart';
 
 /// Error codes raised by agent operations.
@@ -124,6 +127,20 @@ class AgentFetchResponse {
   final String body;
   bool get ok => status >= 200 && status < 300;
   Object? json() => jsonDecode(body);
+}
+
+/// Where [AgentPage.snapshot] reads the page from.
+enum SnapshotSource {
+  /// Chromium's accessibility tree, falling back to [dom] when it has no
+  /// interactive elements (canvas apps) or cannot be read.
+  auto,
+
+  /// Chromium's accessibility tree only: exact roles and names, closed
+  /// shadow roots and cross-origin iframes.
+  accessibility,
+
+  /// The page-JavaScript outline (same-origin frames and open shadow roots).
+  dom,
 }
 
 /// How agent pages answer JavaScript dialogs (agents never see native UI).
@@ -388,6 +405,15 @@ class AgentPage {
   final List<ConsoleMessage> _console = [];
   // ignore: unused_field
   StreamSubscription<ConsoleMessage>? _consoleSub;
+  late final FrameSessions _frames = FrameSessions(controller);
+
+  /// Refs from accessibility snapshots and [find], by number.
+  final Map<int, AxRef> _axRefs = {};
+  int _nextRef = 1;
+
+  /// Whether `@N` refs not in [_axRefs] still point into the page script's
+  /// refs (the last snapshot came from the DOM outline).
+  bool _jsRefs = false;
 
   ChromiumController get controller => tab.controller;
   String? get label => tab.label;
@@ -405,6 +431,11 @@ class AgentPage {
   Future<void> _prepare() async {
     if (!controller.isCreated) {
       await controller.ensureCreated(size: task.browser.viewportSize);
+    }
+    try {
+      await _frames.start();
+    } on ChromiumException {
+      // Cross-origin iframes stay opaque; everything else still works.
     }
   }
 
@@ -503,14 +534,303 @@ class AgentPage {
 
   /// Outline of the visible page (or the whole document with [fullPage]).
   /// Refs (`@N`) stay valid until the next snapshot or navigation.
+  ///
+  /// By default the outline comes from Chromium's accessibility tree, which
+  /// includes cross-origin iframes; see [SnapshotSource].
   Future<PageSnapshot> snapshot({
     bool fullPage = false,
     int maxNodes = 800,
+    SnapshotSource source = SnapshotSource.auto,
   }) => _run(() async {
+    (PageSnapshot, AxOutline)? ax;
+    if (source != SnapshotSource.dom) {
+      try {
+        ax = await _axSnapshot(fullPage: fullPage, maxNodes: maxNodes);
+      } on ChromiumException {
+        if (source == SnapshotSource.accessibility) rethrow;
+      }
+      if (ax != null &&
+          (source == SnapshotSource.accessibility || ax.$1.nodes.isNotEmpty)) {
+        return _useAx(ax);
+      }
+    }
     final r = await _eval(
       'window.__bcef.snapshot(${jsonEncode({'fullPage': fullPage, 'maxNodes': maxNodes})})',
     );
-    return PageSnapshot.fromJson(r as Map<String, dynamic>);
+    final dom = PageSnapshot.fromJson(r as Map<String, dynamic>);
+    // A canvas app: keep the accessibility text if the DOM found no more.
+    if (ax != null && dom.nodes.isEmpty) return _useAx(ax);
+    _axRefs.clear();
+    _jsRefs = true;
+    _nextRef = dom.nodes.length + 1;
+    return dom;
+  });
+
+  PageSnapshot _useAx((PageSnapshot, AxOutline) ax) {
+    _axRefs
+      ..clear()
+      ..addAll(ax.$2.refs);
+    _jsRefs = false;
+    _nextRef = ax.$2.nextRef;
+    return ax.$1;
+  }
+
+  Future<Map<String, dynamic>> _send(
+    String method,
+    Map<String, Object?> params,
+    String? sessionId,
+  ) => controller.callCdp(method, params, sessionId);
+
+  Future<Size> _viewport() async {
+    final m = await controller.callCdp('Page.getLayoutMetrics');
+    final vp = (m['cssLayoutViewport'] ?? m['layoutViewport']) as Map?;
+    final w = (vp?['clientWidth'] as num?)?.toDouble();
+    final h = (vp?['clientHeight'] as num?)?.toDouble();
+    if (w == null || h == null || w <= 0 || h <= 0) return controller.size;
+    return Size(w, h);
+  }
+
+  Future<(PageSnapshot, AxOutline)> _axSnapshot({
+    required bool fullPage,
+    required int maxNodes,
+  }) async {
+    final viewport = await _viewport();
+    final root = await AxCollector(
+      _send,
+      frameSessions: _frames.sessions,
+    ).collect();
+    final outline = buildAxOutline(
+      root: root,
+      url: url,
+      title: title,
+      viewport: viewport,
+      fullPage: fullPage,
+      maxNodes: maxNodes,
+    );
+    final snap = PageSnapshot(
+      url: url,
+      title: title,
+      text: outline.text,
+      nodes: [for (final n in outline.nodes) SnapshotNode.fromJson(n)],
+    );
+    return (snap, outline);
+  }
+
+  /// Finds elements by accessible [role] (`button`, `link`, `textbox`, ...)
+  /// and/or [name] in the page and all its iframes, without a full
+  /// snapshot. Exact names (ignoring case and spacing) win; otherwise names
+  /// containing [name] match, unless [exact] is set. The returned refs work
+  /// with [click], [fill] and the other actions, next to the refs of the
+  /// last snapshot.
+  Future<List<SnapshotNode>> find({
+    String? role,
+    String? name,
+    bool exact = false,
+    int limit = 10,
+  }) => _run(() async {
+    final out = <SnapshotNode>[];
+    for (final m in (await _findAx(role, name, exact)).take(limit)) {
+      final ref = _nextRef++;
+      final shown = axDisplayRole(axRole(m.node));
+      final label = axName(m.node);
+      _axRefs[ref] = _refFor(m, shown, label);
+      out.add(
+        SnapshotNode(
+          ref: '@$ref',
+          role: shown,
+          name: label,
+          value: (m.node['value'] as Map?)?['value']?.toString(),
+          checked: '${axProperty(m.node, 'checked')}' == 'true',
+          disabled: '${axProperty(m.node, 'disabled')}' == 'true',
+        ),
+      );
+    }
+    return out;
+  });
+
+  Future<List<AxMatch>> _findAx(String? role, String? name, bool exact) async {
+    final root = await AxCollector(
+      _send,
+      frameSessions: _frames.sessions,
+      withLayout: false,
+    ).collect();
+    return findAxNodes(root, role: role, name: name, exact: exact);
+  }
+
+  AxRef _refFor(AxMatch m, String role, String name) => AxRef(
+    sessionId: m.frame.sessionId,
+    backendNodeId: (m.node['backendDOMNodeId'] as num).toInt(),
+    role: role,
+    name: name,
+    hops: m.frame.hops,
+  );
+
+  static final RegExp _roleTarget = RegExp(
+    r'''^role=([\w-]+)\s*(?:\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*?))\s*\])?$''',
+  );
+
+  /// The accessibility ref [target] points to, or null when [target] is
+  /// handled by the page script (`text=`, CSS, refs of a DOM snapshot).
+  Future<AxRef?> _axTarget(String target) async {
+    final ref = RegExp(r'^@(\d+)$').firstMatch(target);
+    if (ref != null) {
+      final found = _axRefs[int.parse(ref.group(1)!)];
+      if (found != null) {
+        // A node removed by a navigation or re-render can still be reached
+        // by its backend id until it is garbage collected.
+        final connected = await _callOnRef(
+          target,
+          found,
+          'function () { return this.isConnected; }',
+        );
+        if (connected != true) {
+          throw AgentException(
+            AgentErrorCode.staleRef,
+            '$target is gone; take a new snapshot',
+          );
+        }
+        return found;
+      }
+      if (_jsRefs) return null;
+      throw AgentException(
+        AgentErrorCode.staleRef,
+        '$target is not in the last snapshot; take a new snapshot',
+      );
+    }
+    final role = _roleTarget.firstMatch(target.trim());
+    if (role == null) return null;
+    final name = role.group(2) ?? role.group(3) ?? role.group(4);
+    final matches = await _findAx(role.group(1), name, false);
+    if (matches.isEmpty) {
+      throw AgentException(
+        AgentErrorCode.notFound,
+        'No element matches $target',
+      );
+    }
+    // Prefer an enabled element.
+    final m = matches.firstWhere(
+      (m) => '${axProperty(m.node, 'disabled')}' != 'true',
+      orElse: () => matches.first,
+    );
+    return _refFor(m, axDisplayRole(axRole(m.node)), axName(m.node));
+  }
+
+  /// Runs CDP work on a ref, turning "node is gone" into staleRef.
+  Future<T> _onRef<T>(String target, Future<T> Function() body) async {
+    try {
+      return await body();
+    } on ChromiumException catch (e) {
+      final m = e.message.toLowerCase();
+      if (m.contains('no node') ||
+          m.contains('could not find node') ||
+          m.contains('node with given id') ||
+          m.contains('session with given id') ||
+          m.contains('no session')) {
+        throw AgentException(
+          AgentErrorCode.staleRef,
+          '$target is gone; take a new snapshot',
+        );
+      }
+      if (m.contains('could not compute') || m.contains('not visible')) {
+        throw AgentException(AgentErrorCode.notFound, '$target is not visible');
+      }
+      rethrow;
+    }
+  }
+
+  /// Top-level viewport center of an accessibility ref, after scrolling it
+  /// (and the iframes around it) into view.
+  Future<Map<String, dynamic>> _axPoint(String target, AxRef r) => _onRef(
+    target,
+    () async {
+      for (final hop in r.hops) {
+        await controller.callCdp('DOM.scrollIntoViewIfNeeded', {
+          'backendNodeId': hop.ownerBackendNodeId,
+        }, hop.parentSessionId);
+      }
+      await controller.callCdp('DOM.scrollIntoViewIfNeeded', {
+        'backendNodeId': r.backendNodeId,
+      }, r.sessionId);
+      // Each cross-origin iframe's coordinates start at its content box.
+      var offset = Offset.zero;
+      for (final hop in r.hops) {
+        final box = await controller.callCdp('DOM.getBoxModel', {
+          'backendNodeId': hop.ownerBackendNodeId,
+        }, hop.parentSessionId);
+        final c = _quadBounds(
+          (box['model'] as Map?)?['content'] as List? ?? const [],
+        );
+        if (c != null) offset += c.topLeft;
+      }
+      final q = await controller.callCdp('DOM.getContentQuads', {
+        'backendNodeId': r.backendNodeId,
+      }, r.sessionId);
+      final quads = [
+        for (final quad in q['quads'] as List? ?? const [])
+          ?_quadBounds(quad as List),
+      ]..sort((a, b) => (b.width * b.height).compareTo(a.width * a.height));
+      if (quads.isEmpty) {
+        throw AgentException(AgentErrorCode.notFound, '$target is not visible');
+      }
+      var box = quads.first.shift(offset);
+      // Aim at the part that is on screen.
+      final viewport = Offset.zero & await _viewport();
+      final visible = box.intersect(viewport);
+      if (visible.width > 0 && visible.height > 0) box = visible;
+      return {
+        'x': box.center.dx,
+        'y': box.center.dy,
+        'width': box.width,
+        'height': box.height,
+      };
+    },
+  );
+
+  static Rect? _quadBounds(List<dynamic> q) {
+    if (q.length < 8) return null;
+    final xs = [for (var i = 0; i < q.length; i += 2) (q[i] as num).toDouble()];
+    final ys = [for (var i = 1; i < q.length; i += 2) (q[i] as num).toDouble()];
+    return Rect.fromLTRB(
+      xs.reduce(math.min),
+      ys.reduce(math.min),
+      xs.reduce(math.max),
+      ys.reduce(math.max),
+    );
+  }
+
+  /// Calls [function] with `this` bound to the element of [r].
+  Future<Object?> _callOnRef(
+    String target,
+    AxRef r,
+    String function, [
+    List<Object?> args = const [],
+  ]) => _onRef(target, () async {
+    final resolved = await controller.callCdp('DOM.resolveNode', {
+      'backendNodeId': r.backendNodeId,
+    }, r.sessionId);
+    final objectId = (resolved['object'] as Map?)?['objectId'];
+    if (objectId == null) {
+      throw AgentException(
+        AgentErrorCode.staleRef,
+        '$target is gone; take a new snapshot',
+      );
+    }
+    final result = await controller.callCdp('Runtime.callFunctionOn', {
+      'objectId': objectId,
+      'functionDeclaration': function,
+      'arguments': [
+        for (final a in args) {'value': a},
+      ],
+      'returnByValue': true,
+      'awaitPromise': true,
+    }, r.sessionId);
+    final error = result['exceptionDetails'];
+    if (error is Map) {
+      throw JavaScriptException(
+        '${(error['exception'] as Map?)?['description'] ?? error['text']}',
+      );
+    }
+    return (result['result'] as Map?)?['value'];
   });
 
   /// Evaluates [expression] in the page (promises are awaited).
@@ -577,6 +897,8 @@ fetch(${jsonEncode(url)}, ${jsonEncode({'method': method, 'headers': headers, 'b
   // --- Acting -------------------------------------------------------------------
 
   Future<Map<String, dynamic>> _point(String target) async {
+    final ax = await _axTarget(target);
+    if (ax != null) return _axPoint(target, ax);
     final p = await _eval('window.__bcef.point(${jsonEncode(target)})');
     if (p is! Map<String, dynamic>) {
       throw AgentException(
@@ -653,9 +975,10 @@ fetch(${jsonEncode(url)}, ${jsonEncode({'method': method, 'headers': headers, 'b
       Offset((p['x'] as num).toDouble(), (p['y'] as num).toDouble()),
       at: DateTime.now(),
     );
-    final tag = await _eval(
-      'window.__bcef.focusForFill(${jsonEncode(target)})',
-    );
+    final ax = await _axTarget(target);
+    final tag = ax != null
+        ? await _callOnRef(target, ax, _focusForFillFunction)
+        : await _eval('window.__bcef.focusForFill(${jsonEncode(target)})');
     if (tag == null) {
       throw AgentException(
         AgentErrorCode.notFound,
@@ -739,9 +1062,12 @@ fetch(${jsonEncode(url)}, ${jsonEncode({'method': method, 'headers': headers, 'b
     String target,
     List<String> values,
   ) => _run(() async {
-    final r = await _eval(
-      'window.__bcef.selectOptions(${jsonEncode(target)}, ${jsonEncode(values)})',
-    );
+    final ax = await _axTarget(target);
+    final r = ax != null
+        ? await _callOnRef(target, ax, _selectOptionsFunction, [values])
+        : await _eval(
+            'window.__bcef.selectOptions(${jsonEncode(target)}, ${jsonEncode(values)})',
+          );
     if (r is! List) {
       throw AgentException(
         AgentErrorCode.notFound,
@@ -768,10 +1094,7 @@ fetch(${jsonEncode(url)}, ${jsonEncode({'method': method, 'headers': headers, 'b
       _run(() async {
         final deadline = DateTime.now().add(timeout ?? _timeout);
         while (DateTime.now().isBefore(deadline)) {
-          final found = await _eval(
-            '!!window.__bcef.resolve(${jsonEncode(selector)})',
-          );
-          if (found == true) return;
+          if (await _exists(selector)) return;
           await Future<void>.delayed(const Duration(milliseconds: 150));
         }
         throw AgentException(
@@ -780,9 +1103,42 @@ fetch(${jsonEncode(url)}, ${jsonEncode({'method': method, 'headers': headers, 'b
         );
       });
 
+  Future<bool> _exists(String selector) async {
+    try {
+      final ax = await _axTarget(selector);
+      if (ax == null) {
+        return await _eval(
+              '!!window.__bcef.resolve(${jsonEncode(selector)})',
+            ) ==
+            true;
+      }
+      await _onRef(
+        selector,
+        () => controller.callCdp('DOM.describeNode', {
+          'backendNodeId': ax.backendNodeId,
+        }, ax.sessionId),
+      );
+      return true;
+    } on AgentException catch (e) {
+      if (e.code == AgentErrorCode.notFound) return false;
+      rethrow;
+    }
+  }
+
   /// Sets files on an `<input type=file>` without opening a file picker.
   Future<void> setInputFiles(String target, List<String> absolutePaths) => _run(
     () async {
+      final ax = await _axTarget(target);
+      if (ax != null) {
+        await _onRef(
+          target,
+          () => controller.callCdp('DOM.setFileInputFiles', {
+            'files': absolutePaths,
+            'backendNodeId': ax.backendNodeId,
+          }, ax.sessionId),
+        );
+        return;
+      }
       final r = await controller.callCdp('Runtime.evaluate', {
         'expression':
             '$agentPageScript\n;(window.__bcef.resolve(${jsonEncode(target)}))',
@@ -847,5 +1203,35 @@ fetch(${jsonEncode(url)}, ${jsonEncode({'method': method, 'headers': headers, 'b
       throw AgentException(AgentErrorCode.closed, e.message);
     }
     await _consoleSub?.cancel();
+    await _frames.dispose();
   }
+
+  static const String _focusForFillFunction = '''function () {
+  this.scrollIntoView({block: 'center', behavior: 'instant'});
+  this.focus();
+  if (typeof this.select === 'function' && this.tagName !== 'SELECT') {
+    this.select();
+  } else if (this.isContentEditable) {
+    const range = this.ownerDocument.createRange();
+    range.selectNodeContents(this);
+    const sel = this.ownerDocument.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  return this.tagName.toLowerCase();
+}''';
+
+  static const String _selectOptionsFunction = '''function (values) {
+  if (this.tagName !== 'SELECT') return null;
+  const wanted = new Set(values);
+  const chosen = [];
+  for (const o of this.options) {
+    const hit = wanted.has(o.value) || wanted.has(o.text.trim());
+    o.selected = hit;
+    if (hit) chosen.push(o.value);
+  }
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return chosen;
+}''';
 }

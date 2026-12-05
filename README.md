@@ -39,7 +39,10 @@ disk. Spaces can be pinned, reordered, saved and restored.
 ### AI agents built in
 
 An agent gets its own space and tabs, reads pages as a compact outline with
-references (`@12`), and clicks and types with real input events. It can
+references (`@12`), and clicks and types with real input events. The outline
+comes from Chromium's accessibility tree and includes cross-origin iframes;
+`page.find(role: 'button', name: 'Sign in')` finds one element without a
+full snapshot. It can
 hand control to the person (log in, solve a CAPTCHA) and get it back.
 
 ```dart

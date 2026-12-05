@@ -1,3 +1,21 @@
+## Unreleased
+
+* **Accessibility-tree snapshots.** `AgentPage.snapshot()` now reads
+  Chromium's accessibility tree: browser-computed roles and names, implicit
+  ARIA roles, closed shadow roots, `aria-hidden` content left out, landmarks
+  and lists in the outline, pointer-cursor elements as `clickable`.
+  `SnapshotSource` picks the source; `auto` falls back to the JavaScript
+  outline on pages with no accessible controls.
+* **Cross-origin iframes.** Out-of-process iframes (nested ones too) are
+  attached through flattened CDP sessions, included in snapshots, and can
+  be clicked, filled and uploaded to. `ChromiumController.callCdp` takes a
+  `sessionId`, and `CdpEvent.sessionId` says which iframe sent an event.
+* **Fast lookup.** `AgentPage.find(role:, name:)`, the `page_find` tool and
+  `bcef find <role> [name]` return refs without a full snapshot; targets
+  also accept `role=button[name="Sign in"]`.
+* The JavaScript outline (`SnapshotSource.dom`) knows landmark, list and
+  table roles and skips `aria-hidden` and `inert` content.
+
 ## 0.3.0
 
 * **Works with any agent.** `AgentTools` exposes the agent API as JSON-Schema

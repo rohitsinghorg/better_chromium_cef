@@ -279,6 +279,37 @@ void BrowserClient::ExecuteDevToolsMethod(const std::string& method,
   pending_cdp_[message_id] = std::move(responder);
 }
 
+void BrowserClient::SendSessionMessage(const std::string& session_id,
+                                       const std::string& method,
+                                       CefRefPtr<CefDictionaryValue> params,
+                                       std::shared_ptr<Responder> responder) {
+  if (!browser_) {
+    responder->Error("not_ready", "Browser has not been created yet");
+    return;
+  }
+  std::string params_json = "{}";
+  if (params) {
+    CefRefPtr<CefValue> value = CefValue::Create();
+    value->SetDictionary(params);
+    params_json = CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+    if (params_json.empty()) params_json = "{}";
+  }
+  const int message_id = next_session_message_id_++;
+  const std::string message = Json()
+                                  .Int("id", message_id)
+                                  .Str("sessionId", session_id)
+                                  .Str("method", method)
+                                  .Raw("params", params_json)
+                                  .Build();
+  if (!browser_->GetHost()->SendDevToolsMessage(message.data(),
+                                                message.size())) {
+    responder->Error("cdp_error", "Failed to send DevTools method " + method +
+                                      " to session " + session_id);
+    return;
+  }
+  pending_cdp_[message_id] = std::move(responder);
+}
+
 void BrowserClient::SetCdpSubscriptions(const std::vector<std::string>& events) {
   cdp_subscriptions_ = std::set<std::string>(events.begin(), events.end());
 }
@@ -877,6 +908,65 @@ void BrowserClient::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
 
 // --- CefDevToolsMessageObserver ---------------------------------------------------
 
+bool BrowserClient::OnDevToolsMessage(CefRefPtr<CefBrowser> browser,
+                                      const void* message,
+                                      size_t message_size) {
+  // Only messages from flattened child sessions (out-of-process iframes)
+  // are handled here; CEF's own parsing drops their "sessionId". Everything
+  // else goes on to OnDevToolsMethodResult / OnDevToolsEvent.
+  static constexpr char kSessionKey[] = "\"sessionId\"";
+  const char* begin = static_cast<const char*>(message);
+  if (std::search(begin, begin + message_size, kSessionKey,
+                  kSessionKey + sizeof(kSessionKey) - 1) ==
+      begin + message_size) {
+    return false;
+  }
+  CefRefPtr<CefDictionaryValue> msg =
+      ParseObject(std::string(begin, message_size));
+  const std::string session_id = GetString(msg, "sessionId");
+  if (session_id.empty()) return false;  // "sessionId" was inside params.
+
+  auto write = [&](const char* key) -> std::string {
+    if (!msg->HasKey(key)) return "{}";
+    const std::string json =
+        CefWriteJSON(msg->GetValue(key), JSON_WRITER_DEFAULT).ToString();
+    return json.empty() ? "{}" : json;
+  };
+
+  if (Has(msg, "id")) {
+    auto it = pending_cdp_.find(static_cast<int>(GetInt(msg, "id")));
+    if (it == pending_cdp_.end()) return true;
+    std::shared_ptr<Responder> responder = std::move(it->second);
+    pending_cdp_.erase(it);
+    if (Has(msg, "error")) {
+      responder->Error("cdp_error", write("error"));
+    } else {
+      responder->Success(write("result"));
+    }
+    return true;
+  }
+
+  const std::string name = GetString(msg, "method");
+  if (!name.empty() && WantsCdpEvent(name)) {
+    Emit("cdpEvent", Json()
+                         .Str("method", name)
+                         .Raw("params", write("params"))
+                         .Str("sessionId", session_id)
+                         .Build());
+  }
+  return true;
+}
+
+bool BrowserClient::WantsCdpEvent(const std::string& name) const {
+  if (cdp_subscriptions_.empty()) return false;
+  if (cdp_subscriptions_.count(name) > 0 || cdp_subscriptions_.count("*") > 0) {
+    return true;
+  }
+  const size_t dot = name.find('.');
+  return dot != std::string::npos &&
+         cdp_subscriptions_.count(name.substr(0, dot) + ".*") > 0;
+}
+
 void BrowserClient::OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser,
                                            int message_id, bool success,
                                            const void* result,
@@ -896,17 +986,8 @@ void BrowserClient::OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser,
 void BrowserClient::OnDevToolsEvent(CefRefPtr<CefBrowser> browser,
                                     const CefString& method,
                                     const void* params, size_t params_size) {
-  if (cdp_subscriptions_.empty()) return;
   const std::string name = method.ToString();
-  bool wanted = cdp_subscriptions_.count(name) > 0 ||
-                cdp_subscriptions_.count("*") > 0;
-  if (!wanted) {
-    const size_t dot = name.find('.');
-    if (dot != std::string::npos) {
-      wanted = cdp_subscriptions_.count(name.substr(0, dot) + ".*") > 0;
-    }
-  }
-  if (!wanted) return;
+  if (!WantsCdpEvent(name)) return;
   std::string raw(static_cast<const char*>(params), params_size);
   Emit("cdpEvent", Json().Str("method", name).Raw("params", raw).Build());
 }

@@ -99,7 +99,9 @@ class AgentTools {
   };
   static const _targetSchema = {
     'type': 'string',
-    'description': 'Element: an @ref from page_snapshot (e.g. "@12"), "text=Sign in", or a CSS selector.',
+    'description':
+        'Element: an @ref from page_snapshot or page_find (e.g. "@12"), '
+        'role=button[name="Sign in"], "text=Sign in", or a CSS selector.',
   };
 
   static Map<String, Object?> _schema(
@@ -134,6 +136,30 @@ class AgentTools {
           'type': 'boolean',
           'description': 'Whole document instead of the visible viewport.',
         },
+        'source': {
+          'type': 'string',
+          'enum': ['auto', 'accessibility', 'dom'],
+          'description':
+              'auto (default): Chromium accessibility tree, including cross-origin iframes; '
+              'dom: page-JavaScript outline.',
+        },
+      }),
+    ),
+    AgentToolDefinition(
+      'page_find',
+      'Find elements by accessible role and/or name (page and all iframes) without a full snapshot. '
+          'Returns refs like @31 for page_click / page_fill.',
+      _schema({
+        'role': {
+          'type': 'string',
+          'description':
+              'e.g. button, link, textbox, checkbox, combobox, tab, menuitem',
+        },
+        'name': {
+          'type': 'string',
+          'description': 'Accessible name. Exact match first (ignoring case), else names containing it.',
+        },
+        'exact': {'type': 'boolean'},
       }),
     ),
     AgentToolDefinition(
@@ -364,9 +390,41 @@ class AgentTools {
         );
         return _ok('Loaded ${page.url}\nTitle: ${page.title}');
       case 'page_snapshot':
-        final snap = await (await _page(a))
-            .snapshot(fullPage: a['full_page'] == true);
+        final snap = await (await _page(a)).snapshot(
+          fullPage: a['full_page'] == true,
+          source: SnapshotSource.values.firstWhere(
+            (s) => s.name == a['source'],
+            orElse: () => SnapshotSource.auto,
+          ),
+        );
         return _ok(snap.text);
+      case 'page_find':
+        final role = a['role'] as String?;
+        final name = a['name'] as String?;
+        if ((role == null || role.isEmpty) && (name == null || name.isEmpty)) {
+          throw ArgumentError('"role" or "name" is required');
+        }
+        final found = await (await _page(a)).find(
+          role: role == null || role.isEmpty ? null : role,
+          name: name,
+          exact: a['exact'] == true,
+        );
+        if (found.isEmpty) {
+          return AgentToolResult.text(
+            '${AgentErrorCode.notFound}: no ${role ?? 'element'}'
+            '${name == null ? '' : ' named "$name"'}',
+            isError: true,
+          );
+        }
+        return _ok(
+          found
+              .map(
+                (n) =>
+                    '$n${n.value == null ? '' : ' value="${n.value}"'}'
+                    '${n.checked ? ' [checked]' : ''}${n.disabled ? ' [disabled]' : ''}',
+              )
+              .join('\n'),
+        );
       case 'page_click':
         final page = await _page(a);
         await page.click(

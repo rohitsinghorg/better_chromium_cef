@@ -717,6 +717,12 @@ void Engine::BrowserCall(const std::string& method,
   }
   if (method == "cdp") {
     CefRefPtr<CefDictionaryValue> params = GetDict(args, "params");
+    const std::string session_id = GetString(args, "sessionId");
+    if (!session_id.empty()) {
+      client->SendSessionMessage(session_id, GetString(args, "method"),
+                                 params ? params->Copy(false) : nullptr, r);
+      return;
+    }
     client->ExecuteDevToolsMethod(GetString(args, "method"),
                                   params ? params->Copy(false) : nullptr, r);
     return;
